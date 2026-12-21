@@ -1,0 +1,39 @@
+# Stashd Rust SDK
+
+Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. The first acceptance target is a Collection Export process, not full SDK conformance. No Core, PHP, workspace checkout, database or service is needed.
+
+## Boundaries
+
+- The [Plugin API release](https://github.com/Lost-and-Fonds/plugin-api/tree/b33c7d9cc9ec0c7cd609aff2900c3652f379d323) owns WIT, schemas, normative prose and vectors. The registry release `stashd-protocol` 0.1.0 owns the Rust declarations for all four worlds, method identities, WIT encodings, raw JSON validation, lifecycle decoding and frame sizing. Do not regenerate bindings or maintain a second method catalogue here.
+- The SDK owns the guest endpoint. Use blocking stdio, one hello per launch, one active export, one outstanding callback. Keep bootstrap and outbound envelope construction private: the released crate does not negotiate hello or run a session. Validate the 4096-byte bootstrap separately from each direction's advertised payload maximum. Never put diagnostics on stdout. Idle EOF after negotiation is clean; malformed traffic or interrupted calls end the session without a synthetic WIT reply. A valid typed refusal does not poison the channel.
+- Authors implement world-specific operations, not a frame router. Reuse canonical data where it is suitable for authors; keep JSON, correlation and future ownership bookkeeping out of handlers. A capability is valid only for its invocation. A descriptor is not authority. Transfer owned handles by move, borrow only for the call, and never infer finish, adoption or custody from drop or a lost reply.
+- The host selects and validates the exact package contract, world and artifact before launch. Hello negotiates transport only. Grants, sandboxing, deadlines, persistence, retries, publication and custody are host decisions. Provider behaviour belongs to plugins. No fallback to a legacy contract.
+
+## Acceptance sequence
+
+Each gate requires an independent host exercising a real guest through pipes. Compare decoded JSON and framing against the release, not another consumer of the Rust codec. Exercise fresh launches, sequential reuse, typed refusals and fatal channel failures. Keep host-only assertions distinct from guest evidence.
+
+1. **Session and Collection Export.** Use `export-collection` because it has inline arguments, one inline artifact and only logging as a callable import. Prove hello, exact byte boundaries in both directions, malformed and truncated input, wrong world, duplicate members, correlated logging, interrupted replies and process reuse. Reject guest `limit-exceeded`; transport overflow emits no oversized frame. A callback failure must remain fatal even if a handler ignores it.
+2. **Package and capability foundations.** Launch a packaged example from its root with no flags or inherited configuration. Check package contract and artifact vectors separately from runtime tests. Exercise logging, progress, HTTP, byte streams, staging areas, writers and helpers where imported. Check ranges, sticky EOF, explicit release, stale/wrong handles, accepted failure transfers, lost replies and helper terminal ordering. Use RPC, audit and helper vectors; distinguish scripted decoding from the real 1 GiB/3600 s slow-consumer witness.
+3. **Input.** Test `can-resolve`, `resolve`, `discover`, `acquire`, credential access, acknowledged batches, coverage and opaque continuations. Map acquisition wire cases and traces to state paging, basis confirmation, expectations, reservations, checkpoint receipts, recovery and Retry Missing. Replace a guest after lost acknowledgement; do not claim guest durability.
+4. **Broadcast.** Test `publish` and `operation`, bounded collection reads through EOF, Asset grants, reporter batches and final status. Reject premature success, invalid transfers and accesses outside the invocation.
+5. **Enrichment.** Test credentialless `capabilities` and revision-bound `enrich`, configuration refusals, granted Asset reads, facets, provenance and derived outputs. Reject stale selections and ungranted access.
+6. **Release review.** Reconcile every export, import, resource and refusal against WIT and schemas. Map every vector to a witnessed exchange, host-only obligation or documented gap. Verify a clean standalone build and public API, licences and package contents. Separately run packaged Input against Rust Core (Discovery, progressive acquisition, Resume, Retry Missing, recovery and helpers). Core's Input profile is not a conformance oracle for other worlds or an SDK limit.
+
+## Running the first slice
+
+`run_collection_export` takes the guest receive budget in bytes and a handler. Use the outer `std::io::Result` for terminal session errors (including `context.log(...)?`) and the inner `Result` for an artifact or typed refusal. Return the runner's result from `main`; never retry on the same pipes. `examples/collection_export.rs` is a test guest with deliberate failure modes, not a packaged plugin.
+
+```sh
+cargo test --locked
+cargo build --locked --example collection_export
+python3 tests/peer.py target/debug/examples/collection_export
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+The Python standard-library host is a separate check from `cargo test`. It does not link the SDK, protocol crate or Core. Once registry dependencies are cached, the Cargo commands can run offline.
+
+## Fixture provenance
+
+`tests/vectors/rpc-v1-vectors.json` is unmodified from `protocol/rpc-v1-vectors.json` at Plugin API v0.20.0, revision `b33c7d9cc9ec0c7cd609aff2900c3652f379d323`, SHA-256 `756048c41fa7bd19437dff84c7087648ba2c59f13ed31aaf3d4a9dc137721f99`. Copyright (c) 2026 Hazel Fidecaro, [MIT](LICENSE). Inclusion does not imply execution of every vector.
