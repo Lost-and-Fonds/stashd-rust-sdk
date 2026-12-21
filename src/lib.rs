@@ -4,15 +4,20 @@ use serde::Serialize;
 use serde_json::json;
 use stashd_protocol::{
     collection_export_world::logging_host::LogParams,
+    input_world::input_plugin::CanResolveParams,
     rpc::{self, Call, Frame, Outcome},
 };
 
-pub use stashd_protocol::collection_export_world::{
-    collection_export_plugin::{
-        Collection, CollectionEntry, ExportCollectionParams, ExportedArtifact, OptionValue,
-        PluginError, Setting,
+pub use stashd_protocol::{
+    collection_export_world::{
+        collection_export_plugin::{
+            Collection, CollectionEntry, ExportCollectionParams, ExportedArtifact, OptionValue,
+            PluginError, Setting,
+        },
+        plugin_types::PluginErrorDetail,
     },
-    plugin_types::PluginErrorDetail,
+    input_world::input_host::{OptionValue as InputOptionValue, Source, SourceValue},
+    rpc::DecimalI64,
 };
 
 const BOOTSTRAP: u32 = 4096;
@@ -152,12 +157,24 @@ impl Invocation<'_> {
     }
 }
 
-pub fn run_collection_export(
+#[derive(Serialize)]
+struct Response<'a, T> {
+    protocol: u8,
+    kind: &'static str,
+    id: &'a str,
+    invocation: &'a str,
+    result: T,
+}
+
+/// Drive one launched session: negotiate hello, then serve every lifecycle
+/// request for exactly `C::METHOD` with a correlated response envelope.
+///
+/// Strict request validation, context initialization and the correlated
+/// envelope write are shared; a handler error ends the session without a
+/// synthetic reply. Malformed traffic is terminal.
+fn run_lifecycle<C: Call>(
     maximum: u32,
-    mut export: impl FnMut(
-        ExportCollectionParams,
-        &mut Invocation<'_>,
-    ) -> io::Result<Result<ExportedArtifact, PluginError>>,
+    mut handle: impl FnMut(C, &mut Invocation<'_>) -> io::Result<C::Reply>,
 ) -> io::Result<()> {
     let mut session = Session::open(maximum)?;
     while !session.input.fill_buf()?.is_empty() {
@@ -171,7 +188,7 @@ pub fn run_collection_export(
         else {
             return Err(invalid("expected lifecycle request"));
         };
-        if method != ExportCollectionParams::METHOD.as_str() {
+        if method != C::METHOD.as_str() {
             return Err(invalid("unexpected lifecycle method"));
         }
         let mut context = Invocation {
@@ -181,25 +198,7 @@ pub fn run_collection_export(
             sequence: 0,
             failed: false,
         };
-        let reply = export(params.decode().map_err(invalid)?, &mut context)?;
-        if context.failed {
-            return Err(invalid("logging failed"));
-        }
-        let result: <ExportCollectionParams as Call>::Reply = match reply {
-            Ok(artifact) => Outcome::Ok(artifact),
-            Err(PluginError::LimitExceeded(_)) => {
-                return Err(invalid("host-only Collection Export refusal"));
-            }
-            Err(error) => Outcome::Error(error),
-        };
-        #[derive(Serialize)]
-        struct Response<'a> {
-            protocol: u8,
-            kind: &'static str,
-            id: &'a str,
-            invocation: &'a str,
-            result: <ExportCollectionParams as Call>::Reply,
-        }
+        let result = handle(params.decode().map_err(invalid)?, &mut context)?;
         session.write(&Response {
             protocol: 1,
             kind: "response",
@@ -209,4 +208,48 @@ pub fn run_collection_export(
         })?;
     }
     Ok(())
+}
+
+pub fn run_collection_export(
+    maximum: u32,
+    mut export: impl FnMut(
+        ExportCollectionParams,
+        &mut Invocation<'_>,
+    ) -> io::Result<Result<ExportedArtifact, PluginError>>,
+) -> io::Result<()> {
+    run_lifecycle::<ExportCollectionParams>(maximum, |params, context| {
+        let reply = export(params, context)?;
+        if context.failed {
+            return Err(invalid("logging failed"));
+        }
+        match reply {
+            Ok(artifact) => Ok(Outcome::Ok(artifact)),
+            Err(PluginError::LimitExceeded(_)) => {
+                Err(invalid("host-only Collection Export refusal"))
+            }
+            Err(error) => Ok(Outcome::Error(error)),
+        }
+    })
+}
+
+/// Run the Input capability probe over one launched session.
+///
+/// `can_resolve` receives the canonical [`Source`] — an optional reference and
+/// plugin-defined typed [`SourceValue`]s — and answers a bare boolean: whether
+/// this Input understands this source well enough for Core to route it here.
+/// The decision MUST be cheap, deterministic for the same source and immutable
+/// plugin configuration, and independent of mutable process-local state. It
+/// MUST NOT resolve the source, call imported host capabilities, mutate host
+/// or plugin state, or access credentials.
+///
+/// A `true` result means this Input understands the source, not that resolution
+/// or remote availability is guaranteed. `false` is an ordinary response and
+/// does not end the session. This runner accepts only `can-resolve` requests.
+///
+/// # Errors
+///
+/// A receive budget below 4096 bytes fails before I/O. Negotiation, transport,
+/// or protocol errors end the session without a synthetic reply.
+pub fn run_input_can_resolve(maximum: u32, can_resolve: impl Fn(Source) -> bool) -> io::Result<()> {
+    run_lifecycle::<CanResolveParams>(maximum, |params, _| Ok(can_resolve(params.source)))
 }

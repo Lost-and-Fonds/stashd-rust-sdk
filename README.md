@@ -1,11 +1,11 @@
 # Stashd Rust SDK
 
-Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. The first acceptance target is a Collection Export process, not full SDK conformance. No Core, PHP, workspace checkout, database or service is needed.
+Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. Supports Collection Export and the Input routing probe, not the full Input world or full SDK conformance. No Core, PHP, workspace checkout, database or service is needed for SDK tests.
 
 ## Boundaries
 
 - The [Plugin API release](https://github.com/Lost-and-Fonds/plugin-api/tree/b33c7d9cc9ec0c7cd609aff2900c3652f379d323) owns WIT, schemas, normative prose and vectors. The registry release `stashd-protocol` 0.1.0 owns the Rust declarations for all four worlds, method identities, WIT encodings, raw JSON validation, lifecycle decoding and frame sizing. Do not regenerate bindings or maintain a second method catalogue here.
-- The SDK owns the guest endpoint. Use blocking stdio, one hello per launch, one active export, one outstanding callback. Keep bootstrap and outbound envelope construction private: the released crate does not negotiate hello or run a session. Validate the 4096-byte bootstrap separately from each direction's advertised payload maximum. Never put diagnostics on stdout. Idle EOF after negotiation is clean; malformed traffic or interrupted calls end the session without a synthetic WIT reply. A valid typed refusal does not poison the channel.
+- The SDK owns the guest endpoint. Use blocking stdio, one hello per launch, one active invocation, one outstanding callback. Keep bootstrap and outbound envelope construction private: the released crate does not negotiate hello or run a session. Validate the 4096-byte bootstrap separately from each direction's advertised payload maximum. Never put diagnostics on stdout. Idle EOF after negotiation is clean; malformed traffic or interrupted calls end the session without a synthetic WIT reply. A valid typed refusal does not poison the channel.
 - Authors implement world-specific operations, not a frame router. Reuse canonical data where it is suitable for authors; keep JSON, correlation and future ownership bookkeeping out of handlers. A capability is valid only for its invocation. A descriptor is not authority. Transfer owned handles by move, borrow only for the call, and never infer finish, adoption or custody from drop or a lost reply.
 - The host selects and validates the exact package contract, world and artifact before launch. Hello negotiates transport only. Grants, sandboxing, deadlines, persistence, retries, publication and custody are host decisions. Provider behaviour belongs to plugins. No fallback to a legacy contract.
 
@@ -20,19 +20,22 @@ Each gate requires an independent host exercising a real guest through pipes. Co
 5. **Enrichment.** Test credentialless `capabilities` and revision-bound `enrich`, configuration refusals, granted Asset reads, facets, provenance and derived outputs. Reject stale selections and ungranted access.
 6. **Release review.** Reconcile every export, import, resource and refusal against WIT and schemas. Map every vector to a witnessed exchange, host-only obligation or documented gap. Verify a clean standalone build and public API, licences and package contents. Separately run packaged Input against Rust Core (Discovery, progressive acquisition, Resume, Retry Missing, recovery and helpers). Core's Input profile is not a conformance oracle for other worlds or an SDK limit.
 
-## Running the first slice
+## Running the peer tests
 
 `run_collection_export` takes the guest receive budget in bytes and a handler. Use the outer `std::io::Result` for terminal session errors (including `context.log(...)?`) and the inner `Result` for an artifact or typed refusal. Return the runner's result from `main`; never retry on the same pipes. `examples/collection_export.rs` is a test guest with deliberate failure modes, not a packaged plugin.
 
 ```sh
 cargo test --locked
-cargo build --locked --example collection_export
+cargo build --locked --examples
 python3 tests/peer.py target/debug/examples/collection_export
+python3 tests/input_peer.py target/debug/examples/input_can_resolve
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The Python standard-library host is a separate check from `cargo test`. It does not link the SDK, protocol crate or Core. Once registry dependencies are cached, the Cargo commands can run offline.
+`run_input_can_resolve` takes the same receive budget and a `Fn(Source) -> bool`. The handler receives the canonical optional reference and typed values, without credentials or host capabilities. It must make a cheap, deterministic, local routing decision; `true` means the plugin understands the source, not that it is available. `false` is a normal response and leaves the process reusable; malformed or unsupported calls end the session. `examples/input_can_resolve.rs` is a probe-only test guest, not a complete Input plugin. Typed `resolve`, `discover`, `acquire`, and their host capabilities are still outstanding.
+
+The Python standard-library peers are separate checks from `cargo test`. They do not link the SDK, protocol crate or Core. Once registry dependencies are cached, the Cargo commands can run offline.
 
 ## Fixture provenance
 

@@ -6,7 +6,6 @@ import sys
 import unittest
 
 
-BINARY = Path(sys.argv.pop(1)).resolve()
 CORPUS = json.loads(Path(__file__).with_name('vectors').joinpath('rpc-v1-vectors.json').read_bytes())
 VECTORS = {item['name']: item for item in CORPUS['vectors']}
 LIMITS = VECTORS['rpc-frame-size-boundaries']
@@ -46,9 +45,13 @@ def unique(pairs):
     return dict(pairs)
 
 
-class Peer(unittest.TestCase):
+class RpcPeer(unittest.TestCase):
+    """Shared stdlib pipe harness; each concrete module assigns `binary` in main."""
+
+    binary: Path
+
     def start(self, maximum=HOST, size=0):
-        self.child = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.child = subprocess.Popen([self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, env={})
         self.addCleanup(self.cleanup_child, self.child)
         hello = self.receive(BOOT)
@@ -85,6 +88,8 @@ class Peer(unittest.TestCase):
         self.assertGreaterEqual(self.child.returncode, 0)
         self.assertNotIn(b'panicked', diagnostics)
 
+
+class Peer(RpcPeer):
     def log(self, call, message='demo'):
         callback = self.receive()
         self.assertNotEqual(callback['id'], call['id'])
@@ -180,4 +185,5 @@ class Peer(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    Peer.binary = Path(sys.argv.pop(1)).resolve()
     unittest.main()
