@@ -32,18 +32,20 @@ impl Input for Window {
     }
     fn acquire(&self, params: AcquireParams, host: &mut Host<'_, '_>) -> Result<AcquisitionResult> {
         // The pipe peer pre-declares a sealed three-byte component.
-        host.checkpoint(
-            Component {
-                key: ComponentKey {
-                    asset_key: "book".into(),
-                    component_key: "page-1".into(),
-                },
-                media_type: "text/plain".into(),
-                metadata: vec![],
-                size: 3,
+        let component = Component {
+            key: ComponentKey {
+                asset_key: "book".into(),
+                component_key: "page-1".into(),
             },
-            b"abc",
-        )?;
+            media_type: "text/plain".into(),
+            metadata: vec![],
+            size: 3,
+        };
+        if params.item.id == "helper" {
+            host.checkpoint_helper(component, "identity", &[], b"abc")?;
+        } else {
+            host.checkpoint(component, b"abc")?;
+        }
         Ok(AcquisitionResult {
             scope_revision: params.request.position.scope_revision,
             outcome: ScopeCoverage::Complete,

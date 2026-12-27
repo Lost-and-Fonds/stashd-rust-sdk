@@ -300,21 +300,26 @@ impl Host<'_, '_> {
         )?;
         let mut output = Vec::new();
         let mut exited = false;
+        let mut cancelled = false;
         loop {
             use host::{HelperEvent::*, HelperPollState::*, HelperTerminal};
             let event = self.call(host::HelperProcessNextEventParams {
                 receiver: borrow(&helper),
                 wait_ms: 250,
             })?;
-            if event.invocation_cancel_requested {
-                return Err(failed("Invocation cancelled"));
+            if event.invocation_cancel_requested && !cancelled {
+                self.call(host::HelperProcessCancelParams {
+                    receiver: borrow(&helper),
+                })?;
+                cancelled = true;
             }
             match event.state {
                 End if exited => break,
                 _ if exited => return Err(failed("Unexpected event after helper exit")),
                 Pending => (),
+                Event(Terminal(_)) if cancelled => exited = true,
                 Event(Output(chunk)) => {
-                    if chunk.channel == host::HelperOutputStream::Stdout {
+                    if !cancelled && chunk.channel == host::HelperOutputStream::Stdout {
                         if chunk.bytes.len() > maximum - output.len() {
                             return Err(failed("Helper output too large"));
                         }
@@ -330,11 +335,89 @@ impl Host<'_, '_> {
             }
         }
         self.release(helper)?;
+        if cancelled {
+            return Err(failed("Invocation cancelled"));
+        }
         Ok(output)
     }
     /// Checkpoint exact in-memory content. Finish alone never counts as acceptance.
     pub fn checkpoint(&mut self, component: Component, bytes: &[u8]) -> Result<CustodyReceipt> {
-        self.capture(component, |host, writer| host.write(writer, bytes))
+        self.capture(component, |host, writer| {
+            host.write(&writer, bytes)?;
+            Ok(writer)
+        })
+    }
+    /// Checkpoint the output of a host-approved helper through an owned writer.
+    /// Stdout is staged by the host; live stdout bytes and stderr are not exposed.
+    pub fn checkpoint_helper(
+        &mut self,
+        component: Component,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CustodyReceipt> {
+        let size = component.size;
+        self.capture(component, move |host, writer| {
+            let writer_id = writer.id().to_owned();
+            let stream = host.temporary_stream(input)?;
+            let helper = host.require(
+                host::StartHelperParams {
+                    name: name.into(),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    input: Some(stream),
+                    output: Some(writer),
+                    credentials: vec![],
+                },
+                "Helper launch refused",
+            )?;
+            let mut activity = 0;
+            let mut terminal = None;
+            let mut cancelled = false;
+            let mut valid = true;
+            loop {
+                use host::{HelperEvent::*, HelperPollState::*};
+                let event = host.call(host::HelperProcessNextEventParams {
+                    receiver: borrow(&helper),
+                    wait_ms: 250,
+                })?;
+                if event.invocation_cancel_requested && !cancelled {
+                    host.call(host::HelperProcessCancelParams {
+                        receiver: borrow(&helper),
+                    })?;
+                    cancelled = true;
+                }
+                // Drain even a rejected stream. Never include stderr or helper
+                // details (which may contain temporary URLs) in the result.
+                match event.state {
+                    End => break,
+                    _ if terminal.is_some() => return Err(failed("Event after helper terminal")),
+                    Pending => (),
+                    Event(Output(chunk)) => {
+                        valid &= chunk.channel == host::HelperOutputStream::Stderr
+                    }
+                    Event(StdoutActivity(count)) => {
+                        valid &= (activity..=size).contains(&count.0);
+                        activity = count.0;
+                    }
+                    Event(Terminal(result)) => terminal = Some(result),
+                }
+            }
+            host.release(helper)?;
+            let Some(host::HelperTerminal::Exited(exit)) = terminal else {
+                return Err(failed("Helper did not complete successfully"));
+            };
+            let returned = exit.output.ok_or_else(|| failed("Helper output missing"))?;
+            if cancelled
+                || !valid
+                || activity != size
+                || exit.code != 0
+                || returned.id() != writer_id
+            {
+                host.release(returned)?;
+                return Err(failed("Helper output rejected"));
+            }
+            Ok(returned)
+        })
     }
     /// Stream a mediated response to reservation staging, checking the response
     /// headers and first bytes before any checkpoint is possible.
@@ -357,20 +440,21 @@ impl Host<'_, '_> {
             if !validate(media, &first) {
                 return Err(failed("Response content rejected"));
             }
-            host.write(writer, &first)?;
+            host.write(&writer, &first)?;
             while let Some(bytes) = host.read(&response.body)? {
                 if bytes.is_empty() {
                     return Err(failed("Empty stream chunk"));
                 }
-                host.write(writer, &bytes)?;
+                host.write(&writer, &bytes)?;
             }
-            host.release(response.body)
+            host.release(response.body)?;
+            Ok(writer)
         })
     }
     fn capture(
         &mut self,
         component: Component,
-        write: impl FnOnce(&mut Self, &host::StagedWriter) -> Result<()>,
+        write: impl FnOnce(&mut Self, host::StagedWriter) -> Result<host::StagedWriter>,
     ) -> Result<CustodyReceipt> {
         let Component {
             key,
@@ -410,7 +494,7 @@ impl Host<'_, '_> {
                     },
                     "Reservation writer unavailable",
                 )?;
-                write(self, &writer)?;
+                let writer = write(self, writer)?;
                 let artifact = self.finish(writer)?;
                 if artifact.size_bytes.0 != size {
                     return Err(failed("Unexpected artifact length"));
