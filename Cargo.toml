@@ -8,7 +8,7 @@ repository = "https://github.com/Lost-and-Fonds/stashd-rust-sdk"
 readme = "README.md"
 include = ["/src", "/examples", "/tests/*.rs", "/tests/*.py", "/tests/vectors/*.json", "/README.md", "/LICENSE", "/NOTICE.md", "/RELEASE.md"]
 description = "Guest runtime and authoring library for Stashd Plugin API v0.20.0"
-publish = false
+publish = ["crates-io"]
 
 [dependencies]
 stashd-protocol = "=0.1.0"

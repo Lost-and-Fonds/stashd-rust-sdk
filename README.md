@@ -2,16 +2,18 @@
 
 Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. Supports Collection Export and a bounded Input profile, not the full Input world or full SDK conformance. No Core, PHP, workspace checkout, database or service is needed for SDK tests.
 
-## Development status
+## Using the bounded 0.1.0 profile
 
-`stashd-sdk` **0.1.0 is proposed, not published**. See the [release checklist](RELEASE.md).
-Use an immutable Git revision during development. For example, the source
-exercised by the external Input fixture is:
+Check [crates.io](https://crates.io/crates/stashd-sdk/0.1.0) for availability.
+For the exact first release, use:
 
 ```toml
 [dependencies]
-stashd-sdk = { git = "https://github.com/Lost-and-Fonds/stashd-rust-sdk.git", rev = "18320514b994c2d86eddb262f4454db8379a1ced" }
+stashd-sdk = "=0.1.0"
 ```
+
+See the [release checklist](RELEASE.md) for scope and verification. The
+pre-release interoperability run used source revision `1832051`.
 
 The SDK uses the [released Rust protocol crate](https://github.com/Lost-and-Fonds/stashd-rust-protocol/releases/tag/v0.1.0)
 from crates.io. `rust-toolchain.toml` pins development tools; the SDK targets
