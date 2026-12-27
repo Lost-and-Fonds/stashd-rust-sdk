@@ -2,7 +2,11 @@
 name = "stashd-sdk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
+repository = "https://github.com/Lost-and-Fonds/stashd-rust-sdk"
+readme = "README.md"
+include = ["/src", "/examples", "/tests/*.rs", "/tests/*.py", "/tests/vectors/*.json", "/README.md", "/LICENSE", "/NOTICE.md", "/RELEASE.md"]
 description = "Guest runtime and authoring library for Stashd Plugin API v0.20.0"
 publish = false
 
