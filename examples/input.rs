@@ -26,11 +26,24 @@ impl Input for Window {
             progress: DiscoveryProgress::Finished(DiscoveryFinish::Exhaustive(None)),
         })
     }
-    fn acquire(&self, _: AcquireParams, _: &mut Host<'_, '_>) -> Result<AcquisitionResult> {
-        Err(PluginError::Unsupported(PluginErrorDetail {
-            message: "Empty window".into(),
-            retryable: false,
-        }))
+    fn acquire(&self, params: AcquireParams, host: &mut Host<'_, '_>) -> Result<AcquisitionResult> {
+        // The pipe peer pre-declares a sealed three-byte component.
+        host.checkpoint(
+            Component {
+                key: ComponentKey {
+                    asset_key: "book".into(),
+                    component_key: "page-1".into(),
+                },
+                media_type: "text/plain".into(),
+                metadata: vec![],
+                size: 3,
+            },
+            b"abc",
+        )?;
+        Ok(AcquisitionResult {
+            scope_revision: params.request.position.scope_revision,
+            outcome: ScopeCoverage::Complete,
+        })
     }
 }
 fn main() -> std::io::Result<()> {

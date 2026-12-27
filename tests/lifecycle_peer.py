@@ -40,6 +40,31 @@ class Lifecycle(RpcPeer):
         self.assertEqual(self.receive()['result']['ok']['id'], 'window')
         self.finish()
 
+    def test_replayed_receipt_must_identify_requested_component(self):
+        from hashlib import sha512
+        key = {'asset-key': 'book', 'component-key': 'page-1'}
+        call = {**LIFECYCLE, 'method': 'stashd:plugin/input-plugin.acquire', 'params': {
+            'item': {'id': '1', 'reference': 'chapter', 'source': None, 'size-bytes': '3',
+                     'size-estimated': False, 'metadata': []},
+            'options': {'options': [], 'credentials': []},
+            'request': {'intent': 'new', 'maximum-changes-per-update': 8, 'maximum-entries-per-page': 1,
+                        'position': {'scope-revision': '3', 'coverage': 'complete',
+                                     'capture-basis': 'edition', 'continuation': None}}}}
+        for actual in [key, {**key, 'component-key': 'page-2'}]:
+            self.start()
+            self.send(frame(call))
+            reserve = self.receive()
+            self.assertEqual(reserve['method'], 'stashd:plugin/input-host.reserve')
+            self.assertEqual(reserve['params'], {'key': key})
+            receipt = {'id': 'receipt', 'asset-id': 'a', 'key': actual, 'size-bytes': '3',
+                       'sha512': sha512(b'abc').hexdigest()}
+            self.send(frame(response(reserve, {'ok': {'tag': 'already-accepted', 'value': receipt}})))
+            if key == actual:
+                self.assertEqual(self.receive(), response(call, {'ok': {'scope-revision': '3', 'outcome': 'complete'}}))
+            else:
+                self.assertIn('error', self.receive()['result'])
+            self.finish()
+
     def test_reuse_and_ack(self):
         self.start()
         probe = can_resolve({'reference': 'window', 'values': []})

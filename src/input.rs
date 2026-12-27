@@ -345,7 +345,15 @@ impl Host<'_, '_> {
             media_type,
             size,
         } = component;
-        let reserved = self.require(ReserveParams { key }, "Reservation refused")?;
+        // Keep the requested identity to validate both a replay and a fresh
+        // acknowledgement. The generated argument record owns its strings.
+        let request = ReserveParams {
+            key: ComponentKey {
+                asset_key: key.asset_key.clone(),
+                component_key: key.component_key.clone(),
+            },
+        };
+        let reserved = self.require(request, "Reservation refused")?;
         let receipt = match reserved {
             ReservationResult::AlreadyAccepted(receipt) => receipt,
             ReservationResult::Reserved(ReservedComponent {
@@ -386,8 +394,14 @@ impl Host<'_, '_> {
                 receipt
             }
         };
-        if receipt.size_bytes.0 != size {
-            return Err(failed("Unexpected custody receipt length"));
+        if receipt.key != key
+            || receipt.size_bytes.0 != size
+            || receipt.id.is_empty()
+            || receipt.asset_id.is_empty()
+            || receipt.sha512.len() != 128
+            || !receipt.sha512.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(failed("Unexpected custody receipt"));
         }
         Ok(receipt)
     }
