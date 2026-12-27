@@ -150,16 +150,19 @@ impl Host<'_, '_> {
         )
     }
     fn response(&mut self, url: String) -> Result<http::HttpResponse> {
+        self.request(http::HttpRequest {
+            method: "GET".into(),
+            url,
+            credential: None,
+            headers: vec![],
+            body: None,
+        })
+    }
+    fn request(&mut self, request: http::HttpRequest) -> Result<http::HttpResponse> {
         let client = self.call(http::OpenHttpClientParams {})?;
         let reply = self.call(http::HttpClientRequestParams {
             receiver: borrow(&client),
-            request: http::HttpRequest {
-                method: "GET".into(),
-                url,
-                credential: None,
-                headers: vec![],
-                body: None,
-            },
+            request,
         })?;
         self.release(client)?;
         match reply {
@@ -192,6 +195,32 @@ impl Host<'_, '_> {
     /// Read a bounded document through host mediation, never a guest socket.
     pub fn get(&mut self, url: String, maximum: usize) -> Result<Vec<u8>> {
         let body = self.response(url)?.body;
+        self.document(body, maximum)
+    }
+    /// POST JSON via a host-owned temporary stream and read a bounded document.
+    /// No cookies, credentials or redirects are requested. The host decides
+    /// whether this invocation may stage bytes and contact the origin.
+    pub fn post_json(
+        &mut self,
+        url: String,
+        value: &serde_json::Value,
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(value).map_err(|_| failed("Invalid JSON request"))?;
+        let stream = self.temporary_stream(&bytes)?;
+        let response = self.request(http::HttpRequest {
+            method: "POST".into(),
+            url,
+            credential: None,
+            headers: vec![http::HttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: Some(stream),
+        })?;
+        self.document(response.body, maximum)
+    }
+    fn document(&mut self, body: host::ByteStream, maximum: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.read(&body)? {
             if chunk.is_empty() || chunk.len() > maximum - bytes.len() {
@@ -226,15 +255,7 @@ impl Host<'_, '_> {
         self.release(writer)?;
         Ok(artifact)
     }
-    /// Run a host-approved filter with a temporary artifact on stdin. No shell,
-    /// no stderr disclosure, no successful output before zero exit and end.
-    pub fn filter(
-        &mut self,
-        name: &str,
-        args: &[&str],
-        input: &[u8],
-        maximum: usize,
-    ) -> Result<Vec<u8>> {
+    fn temporary_stream(&mut self, input: &[u8]) -> Result<host::ByteStream> {
         let area = self.call(host::OpenStagingAreaParams {})?;
         let writer = self.require(
             host::StagingAreaCreateParams {
@@ -252,8 +273,21 @@ impl Host<'_, '_> {
                 offset: DecimalU64(0),
                 length: None,
             },
-            "Helper stdin unavailable",
+            "Temporary stream unavailable",
         )?;
+        self.release(area)?;
+        Ok(stream)
+    }
+    /// Run a host-approved filter with a temporary artifact on stdin. No shell,
+    /// no stderr disclosure, no successful output before zero exit and end.
+    pub fn filter(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        let stream = self.temporary_stream(input)?;
         let helper = self.require(
             host::StartHelperParams {
                 name: name.into(),
@@ -296,7 +330,6 @@ impl Host<'_, '_> {
             }
         }
         self.release(helper)?;
-        self.release(area)?;
         Ok(output)
     }
     /// Checkpoint exact in-memory content. Finish alone never counts as acceptance.

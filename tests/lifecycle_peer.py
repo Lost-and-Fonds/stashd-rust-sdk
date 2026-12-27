@@ -40,6 +40,43 @@ class Lifecycle(RpcPeer):
         self.assertEqual(self.receive()['result']['ok']['id'], 'window')
         self.finish()
 
+    def test_json_post_transfers_the_staged_stream_once(self):
+        self.start()
+        call = resolve_call()
+        url = 'https://feed.invalid/query'
+        call['params']['source']['reference'] = url
+        self.send(frame(call))
+
+        def resource(name, label):
+            return {'$resource': {'type': 'stashd:plugin/' + name, 'id': label}}
+
+        area = resource('io-host.staging-area', 'a')
+        writer = resource('io-host.staged-writer', 'w')
+        upload = resource('io-host.byte-stream', 'u')
+        client = resource('http-host.http-client', 'c')
+        artifact = {'reference': 'temporary', 'media-type': None, 'size-bytes': '10', 'metadata': []}
+        for method, result in [('io-host.open-staging-area', area),
+                               ('io-host.staging-area.create', {'ok': writer}),
+                               ('io-host.staged-writer.write', {'ok': None}),
+                               ('io-host.staged-writer.finish', {'ok': artifact}),
+                               ('rpc.resource-drop', None),
+                               ('io-host.open-staged-artifact', {'ok': upload}),
+                               ('rpc.resource-drop', None),
+                               ('http-host.open-http-client', client),
+                               ('http-host.http-client.request', {'error': 'denied'}),
+                               ('rpc.resource-drop', None)]:
+            callback = self.receive()
+            self.assertEqual(callback['method'], 'stashd:plugin/' + method)
+            if method == 'io-host.staged-writer.write':
+                self.assertEqual(bytes(callback['params']['bytes']), b'{"page":1}')
+            if method == 'http-host.http-client.request':
+                self.assertEqual(callback['params']['request'], {
+                    'url': url, 'method': 'POST', 'body': upload, 'credential': None,
+                    'headers': [{'name': 'content-type', 'value': 'application/json'}]})
+            self.send(frame(response(callback, result)))
+        self.assertIn('error', self.receive()['result'])
+        self.finish()
+
     def test_replayed_receipt_must_identify_requested_component(self):
         from hashlib import sha512
         key = {'asset-key': 'book', 'component-key': 'page-1'}

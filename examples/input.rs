@@ -8,7 +8,11 @@ impl Input for Window {
     }
     fn resolve(&self, params: ResolveParams, host: &mut Host<'_, '_>) -> Result<ResolvedInput> {
         if let Some(url) = params.source.reference {
-            host.get(url, 1024)?;
+            if url == "https://feed.invalid/query" {
+                host.post_json(url, &serde_json::json!({"page": 1}), 1024)?;
+            } else {
+                host.get(url, 1024)?;
+            }
         }
         Ok(ResolvedInput {
             id: "window".into(),
