@@ -2,6 +2,30 @@
 
 Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. Supports Collection Export and a bounded Input profile, not the full Input world or full SDK conformance. No Core, PHP, workspace checkout, database or service is needed for SDK tests.
 
+## Development status
+
+`stashd-sdk` **0.1.0 is proposed, not published**. See the [release checklist](RELEASE.md).
+Use an immutable Git revision during development. For example, the source
+exercised by the external Input fixture is:
+
+```toml
+[dependencies]
+stashd-sdk = { git = "https://github.com/Lost-and-Fonds/stashd-rust-sdk.git", rev = "18320514b994c2d86eddb262f4454db8379a1ced" }
+```
+
+The SDK uses the [released Rust protocol crate](https://github.com/Lost-and-Fonds/stashd-rust-protocol/releases/tag/v0.1.0)
+from crates.io. `rust-toolchain.toml` pins development tools; the SDK targets
+Rust 1.85 or later. The pipe peers require Python 3. No Rust code in the SDK
+selects a host, manages a Vault or fetches a provider directly.
+
+The local YouTube `native/tests/channel.py` run at provider `5b79036` and
+Core `0f44675` exercised the pinned guest in an installed package through
+Discovery, acquisition, offline helper selection, mediated HTTPS and Resume
+with the original receipt after worker death. Only upstream responses were
+synthetic. This was not a live download, deployment qualification or a test
+of every import. The sequence below describes the wider verification plan,
+not a list of completed gates.
+
 ## Boundaries
 
 - The [Plugin API release](https://github.com/Lost-and-Fonds/plugin-api/tree/b33c7d9cc9ec0c7cd609aff2900c3652f379d323) owns WIT, schemas, normative prose and vectors. The registry release `stashd-protocol` 0.1.0 owns the Rust declarations for all four worlds, method identities, WIT encodings, raw JSON validation, lifecycle decoding and frame sizing. Do not regenerate bindings or maintain a second method catalogue here.

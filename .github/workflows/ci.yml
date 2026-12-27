@@ -1,0 +1,45 @@
+name: SDK checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --doc
+      - name: Verify the packaged guest and run the independent pipe tests
+        run: |
+          cargo package --locked --list
+          cargo package --locked
+          tar -xf target/package/stashd-sdk-*.crate -C "$RUNNER_TEMP"
+          export RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d ' ' -f 1)"
+          cd "$RUNNER_TEMP"/stashd-sdk-*/
+          echo '756048c41fa7bd19437dff84c7087648ba2c59f13ed31aaf3d4a9dc137721f99  tests/vectors/rpc-v1-vectors.json' | sha256sum -c -
+          cargo test --locked
+          cargo build --locked --examples
+          python3 -B tests/peer.py target/debug/examples/collection_export
+          python3 -B tests/input_peer.py target/debug/examples/input_can_resolve
+          python3 -B tests/lifecycle_peer.py target/debug/examples/input
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.0 --profile minimal
+      - run: cargo +1.85.0 test --locked --all-targets
