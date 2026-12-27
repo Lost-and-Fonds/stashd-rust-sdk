@@ -20,6 +20,26 @@ class Lifecycle(RpcPeer):
                          'progress': {'tag': 'finished', 'value': {'tag': 'exhaustive', 'value': None}}}})
         return call, callback
 
+    def test_http_resources_released_with_canonical_control_method(self):
+        self.start()
+        call = resolve_call()
+        call['params']['source']['reference'] = 'https://feed.invalid/'
+        self.send(frame(call))
+        client = {'$resource': {'type': 'stashd:plugin/http-host.http-client', 'id': 'c'}}
+        body = {'$resource': {'type': 'stashd:plugin/io-host.byte-stream', 'id': 'b'}}
+        for method, result in [('http-host.open-http-client', client),
+                               ('http-host.http-client.request', {'ok': {'status': 200, 'headers': [], 'body': body}}),
+                               ('rpc.resource-drop', None), ('io-host.byte-stream.read', {'ok': [1, 2]}),
+                               ('io-host.byte-stream.read', {'ok': None}), ('rpc.resource-drop', None)]:
+            callback = self.receive()
+            self.assertEqual(callback['method'], 'stashd:plugin/' + method)
+            if method == 'rpc.resource-drop':
+                self.assertEqual(callback['params'], {'resource': client})
+                client = body
+            self.send(frame(response(callback, result)))
+        self.assertEqual(self.receive()['result']['ok']['id'], 'window')
+        self.finish()
+
     def test_reuse_and_ack(self):
         self.start()
         probe = can_resolve({'reference': 'window', 'values': []})

@@ -108,7 +108,10 @@ impl Host<'_, '_> {
     }
     fn release<R: Resource>(&mut self, resource: Handle<R>) -> Result<()> {
         self.0
-            .exchange("rpc.resource-drop", json!({"resource":resource}))
+            .exchange(
+                "stashd:plugin/rpc.resource-drop",
+                json!({"resource":resource}),
+            )
             .map_err(channel)
     }
     /// Wait for the host's durable discovery acknowledgement.

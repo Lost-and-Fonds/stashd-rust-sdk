@@ -6,7 +6,10 @@ impl Input for Window {
     fn can_resolve(&self, source: Source) -> bool {
         source.reference.as_deref() == Some("window")
     }
-    fn resolve(&self, _: ResolveParams, _: &mut Host<'_, '_>) -> Result<ResolvedInput> {
+    fn resolve(&self, params: ResolveParams, host: &mut Host<'_, '_>) -> Result<ResolvedInput> {
+        if let Some(url) = params.source.reference {
+            host.get(url, 1024)?;
+        }
         Ok(ResolvedInput {
             id: "window".into(),
             canonical_reference: None,
