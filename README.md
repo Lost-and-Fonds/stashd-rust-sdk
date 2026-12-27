@@ -1,6 +1,6 @@
 # Stashd Rust SDK
 
-Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. Supports Collection Export and the Input routing probe, not the full Input world or full SDK conformance. No Core, PHP, workspace checkout, database or service is needed for SDK tests.
+Independent MIT guest library, in development. Targets `stashd:plugin@0.20.0` over native RPC v1 only. Supports Collection Export and a bounded Input profile, not the full Input world or full SDK conformance. No Core, PHP, workspace checkout, database or service is needed for SDK tests.
 
 ## Boundaries
 
@@ -29,11 +29,12 @@ cargo test --locked
 cargo build --locked --examples
 python3 tests/peer.py target/debug/examples/collection_export
 python3 tests/input_peer.py target/debug/examples/input_can_resolve
+python3 tests/lifecycle_peer.py target/debug/examples/input
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`run_input_can_resolve` takes the same receive budget and a `Fn(Source) -> bool`. The handler receives the canonical optional reference and typed values, without credentials or host capabilities. It must make a cheap, deterministic, local routing decision; `true` means the plugin understands the source, not that it is available. `false` is a normal response and leaves the process reusable; malformed or unsupported calls end the session. `examples/input_can_resolve.rs` is a probe-only test guest, not a complete Input plugin. Typed `resolve`, `discover`, `acquire`, and their host capabilities are still outstanding.
+`run_input_can_resolve` takes the same receive budget and a `Fn(Source) -> bool`. The handler receives the canonical optional reference and typed values, without credentials or host capabilities. It must make a cheap, deterministic, local routing decision; `true` means the plugin understands the source, not that it is available. `false` is a normal response and leaves the process reusable; malformed or unsupported calls end the session. `examples/input_can_resolve.rs` is a probe-only test guest, not a complete Input plugin. For the full lifecycle dispatcher implement `input::Input` and call `input::run`. `input::Host` keeps wire handles private. Its bounded profile supports anonymous GET, discovery acknowledgement, acquisition-state paging, confirmation, expectations, exact in-memory or streamed HTTP checkpoints and a host-approved stdin/stdout filter. A new reservation is not implicit acceptance: the SDK checks the finished length, explicitly checkpoints and waits for the receipt. A malformed or lost reply ends the session, even if a handler catches the error. Reconcile via state on the next invocation. Explicit resource cleanup covers successful operations; the host reclaims invocation resources on failure. This convenience profile maps most typed host refusals to non-retryable lifecycle failures; it does not offer general credential handling, arbitrary streaming, transferred helper writers or full conformance. The independent lifecycle peer checks dispatch, batch refusal, acknowledgement and correlation. The separate packaged provider acceptance is needed to exercise real acquisition.
 
 The Python standard-library peers are separate checks from `cargo test`. They do not link the SDK, protocol crate or Core. Once registry dependencies are cached, the Cargo commands can run offline.
 

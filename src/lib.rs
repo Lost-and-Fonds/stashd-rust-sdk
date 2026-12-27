@@ -20,6 +20,8 @@ pub use stashd_protocol::{
     rpc::DecimalI64,
 };
 
+pub mod input;
+
 const BOOTSTRAP: u32 = 4096;
 
 fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -118,6 +120,20 @@ pub struct Invocation<'a> {
 
 impl Invocation<'_> {
     pub fn log(&mut self, message: impl Into<String>) -> io::Result<()> {
+        self.call(LogParams {
+            message: message.into(),
+        })
+    }
+
+    fn call<C: Call>(&mut self, params: C) -> io::Result<C::Reply> {
+        self.exchange(C::METHOD.as_str(), params)
+    }
+
+    fn exchange<T: rpc::WireValue>(
+        &mut self,
+        method: &str,
+        params: impl Serialize,
+    ) -> io::Result<T> {
         if self.failed {
             return Err(invalid("session failed"));
         }
@@ -132,28 +148,23 @@ impl Invocation<'_> {
                 break candidate;
             }
         };
-        let params = LogParams {
-            message: message.into(),
-        };
         self.session.write(
             &json!({"protocol":1,"kind":"request","id":id,"invocation":self.invocation,
-            "method":LogParams::METHOD.as_str(),"params":params}),
+            "method":method,"params":params}),
         )?;
         let bytes = self.session.read()?;
-        match rpc::decode_frame(&bytes).map_err(invalid)? {
+        let value = match rpc::decode_frame(&bytes).map_err(invalid)? {
             Frame::Response {
                 id: echoed,
                 invocation,
                 result,
             } if echoed == id && invocation == self.invocation => {
-                result
-                    .decode::<<LogParams as Call>::Reply>()
-                    .map_err(invalid)?;
+                result.decode().map_err(invalid)?
             }
-            _ => return Err(invalid("unmatched logging response")),
-        }
+            _ => return Err(invalid("unmatched callback response")),
+        };
         self.failed = false;
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -176,6 +187,18 @@ fn run_lifecycle<C: Call>(
     maximum: u32,
     mut handle: impl FnMut(C, &mut Invocation<'_>) -> io::Result<C::Reply>,
 ) -> io::Result<()> {
+    serve(maximum, |method, params, context| {
+        if method != C::METHOD.as_str() {
+            return Err(invalid("unexpected lifecycle method"));
+        }
+        handle(params.decode().map_err(invalid)?, context)
+    })
+}
+
+fn serve<T: Serialize>(
+    maximum: u32,
+    mut dispatch: impl FnMut(&str, rpc::Payload<'_>, &mut Invocation<'_>) -> io::Result<T>,
+) -> io::Result<()> {
     let mut session = Session::open(maximum)?;
     while !session.input.fill_buf()?.is_empty() {
         let bytes = session.read()?;
@@ -188,9 +211,6 @@ fn run_lifecycle<C: Call>(
         else {
             return Err(invalid("expected lifecycle request"));
         };
-        if method != C::METHOD.as_str() {
-            return Err(invalid("unexpected lifecycle method"));
-        }
         let mut context = Invocation {
             session: &mut session,
             invocation: &invocation,
@@ -198,7 +218,10 @@ fn run_lifecycle<C: Call>(
             sequence: 0,
             failed: false,
         };
-        let result = handle(params.decode().map_err(invalid)?, &mut context)?;
+        let result = dispatch(&method, params, &mut context)?;
+        if context.failed {
+            return Err(invalid("callback failed"));
+        }
         session.write(&Response {
             protocol: 1,
             kind: "response",
@@ -219,9 +242,6 @@ pub fn run_collection_export(
 ) -> io::Result<()> {
     run_lifecycle::<ExportCollectionParams>(maximum, |params, context| {
         let reply = export(params, context)?;
-        if context.failed {
-            return Err(invalid("logging failed"));
-        }
         match reply {
             Ok(artifact) => Ok(Outcome::Ok(artifact)),
             Err(PluginError::LimitExceeded(_)) => {

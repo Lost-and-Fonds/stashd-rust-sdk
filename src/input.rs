@@ -1,0 +1,391 @@
+//! Synchronous v0.20 Input lifecycle and a bounded subset of host capabilities.
+//! Transport errors poison the session. A typed refusal is a lifecycle result.
+use super::{Invocation, invalid, serve};
+use serde::Serialize;
+use serde_json::json;
+use stashd_protocol::input_world::{http_host as http, io_host as host};
+use stashd_protocol::rpc::{Borrowed, Call, Handle, Outcome, Resource};
+use std::io;
+
+pub use stashd_protocol::input_world::{
+    input_host::*, input_plugin::*, io_host::PluginMetadata, plugin_types::PluginErrorDetail,
+};
+pub use stashd_protocol::rpc::DecimalU64;
+
+pub type Result<T> = std::result::Result<T, PluginError>;
+
+/// The probe has no host capabilities. Other operations have one scoped context.
+pub trait Input {
+    fn can_resolve(&self, source: Source) -> bool;
+    fn resolve(&self, params: ResolveParams, host: &mut Host<'_, '_>) -> Result<ResolvedInput>;
+    fn discover(&self, params: DiscoverParams, host: &mut Host<'_, '_>) -> Result<()>;
+    fn acquire(&self, params: AcquireParams, host: &mut Host<'_, '_>) -> Result<AcquisitionResult>;
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Probe(bool),
+    Resolve(ResolveReply),
+    Discover(DiscoverReply),
+    Acquire(AcquireReply),
+}
+
+fn outcome<T>(result: Result<T>) -> Outcome<T, PluginError> {
+    match result {
+        Ok(value) => Outcome::Ok(value),
+        Err(error) => Outcome::Error(error),
+    }
+}
+
+/// Negotiate once and serve only Input exports, including sequential invocations.
+pub fn run(maximum: u32, plugin: impl Input) -> io::Result<()> {
+    serve(maximum, |method, params, invocation| {
+        let mut host = Host(invocation);
+        if method == CanResolveParams::METHOD.as_str() {
+            Ok(Reply::Probe(plugin.can_resolve(
+                params.decode::<CanResolveParams>().map_err(invalid)?.source,
+            )))
+        } else if method == ResolveParams::METHOD.as_str() {
+            Ok(Reply::Resolve(outcome(
+                plugin.resolve(params.decode().map_err(invalid)?, &mut host),
+            )))
+        } else if method == DiscoverParams::METHOD.as_str() {
+            Ok(Reply::Discover(outcome(
+                plugin.discover(params.decode().map_err(invalid)?, &mut host),
+            )))
+        } else if method == AcquireParams::METHOD.as_str() {
+            Ok(Reply::Acquire(outcome(
+                plugin.acquire(params.decode().map_err(invalid)?, &mut host),
+            )))
+        } else {
+            Err(invalid("unexpected Input method"))
+        }
+    })
+}
+
+fn detail(message: &str, retryable: bool) -> PluginErrorDetail {
+    PluginErrorDetail {
+        message: message.into(),
+        retryable,
+    }
+}
+fn failed(message: &str) -> PluginError {
+    PluginError::Failed(detail(message, false))
+}
+fn channel(_: io::Error) -> PluginError {
+    failed("Input session interrupted")
+}
+
+// Only reconstruct a borrowed wire position. Never duplicate an owned capability.
+fn borrow<R: Resource>(handle: &Handle<R>) -> Borrowed<Handle<R>> {
+    Borrowed(Handle::new(handle.id().to_owned()).expect("validated nonempty resource ID"))
+}
+
+/// Component to checkpoint. The key must already be declared by this producer.
+pub struct Component {
+    pub key: ComponentKey,
+    pub media_type: String,
+    pub metadata: Vec<PluginMetadata>,
+    pub size: u64,
+}
+
+/// Invocation-local operations. Resources are never exposed to the next invocation.
+pub struct Host<'a, 's>(&'a mut Invocation<'s>);
+impl Host<'_, '_> {
+    fn call<C: Call>(&mut self, params: C) -> Result<C::Reply> {
+        self.0.call(params).map_err(channel)
+    }
+    fn require<T, E>(
+        &mut self,
+        params: impl Call<Reply = Outcome<T, E>>,
+        message: &str,
+    ) -> Result<T> {
+        match self.call(params)? {
+            Outcome::Ok(value) => Ok(value),
+            Outcome::Error(_) => Err(failed(message)),
+        }
+    }
+    fn release<R: Resource>(&mut self, resource: Handle<R>) -> Result<()> {
+        self.0
+            .exchange("rpc.resource-drop", json!({"resource":resource}))
+            .map_err(channel)
+    }
+    /// Wait for the host's durable discovery acknowledgement.
+    pub fn commit(&mut self, batch: DiscoveryBatch) -> Result<()> {
+        self.require(
+            CommitDiscoveryBatchParams { batch },
+            "Discovery batch refused",
+        )
+    }
+    /// Read one page of the host's immutable position snapshot.
+    pub fn state(&mut self, cursor: Option<String>, maximum: u32) -> Result<AcquisitionPage> {
+        self.require(
+            AcquisitionStateParams { cursor, maximum },
+            "Acquisition state unavailable",
+        )
+    }
+    /// Confirm the saved basis before mutating a resumed scope.
+    pub fn confirm(
+        &mut self,
+        capture_basis: String,
+        compatibility: SourceCompatibility,
+    ) -> Result<()> {
+        self.require(
+            ConfirmResumeParams {
+                capture_basis,
+                compatibility,
+            },
+            "Basis confirmation refused",
+        )
+    }
+    /// Apply an atomic revision-checked declaration or seal.
+    pub fn update(&mut self, update: ExpectationUpdate) -> Result<AcquisitionPosition> {
+        self.require(
+            UpdateExpectationsParams { update },
+            "Expectation update refused",
+        )
+    }
+    fn response(&mut self, url: String) -> Result<http::HttpResponse> {
+        let client = self.call(http::OpenHttpClientParams {})?;
+        let reply = self.call(http::HttpClientRequestParams {
+            receiver: borrow(&client),
+            request: http::HttpRequest {
+                method: "GET".into(),
+                url,
+                credential: None,
+                headers: vec![],
+                body: None,
+            },
+        })?;
+        self.release(client)?;
+        match reply {
+            Outcome::Ok(response) if response.status == 200 => Ok(response),
+            Outcome::Ok(response) => {
+                self.release(response.body)?;
+                Err(PluginError::Unavailable(detail(
+                    &format!("HTTP status {}", response.status),
+                    response.status >= 500,
+                )))
+            }
+            Outcome::Error(http::HttpError::RateLimited) => {
+                Err(PluginError::RateLimited(detail("HTTP rate limited", true)))
+            }
+            Outcome::Error(http::HttpError::Denied) => Err(failed("HTTP grant denied")),
+            Outcome::Error(_) => Err(PluginError::Unavailable(detail(
+                "HTTP transfer failed",
+                true,
+            ))),
+        }
+    }
+    fn read(&mut self, stream: &host::ByteStream) -> Result<Option<Vec<u8>>> {
+        self.require(
+            host::ByteStreamReadParams {
+                receiver: borrow(stream),
+            },
+            "Response stream failed",
+        )
+    }
+    /// Read a bounded document through host mediation, never a guest socket.
+    pub fn get(&mut self, url: String, maximum: usize) -> Result<Vec<u8>> {
+        let body = self.response(url)?.body;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = self.read(&body)? {
+            if chunk.is_empty() || chunk.len() > maximum - bytes.len() {
+                self.release(body)?;
+                return Err(failed("Invalid HTTP body length"));
+            }
+            bytes.extend(chunk);
+        }
+        self.release(body)?;
+        Ok(bytes)
+    }
+    fn write(&mut self, writer: &host::StagedWriter, bytes: &[u8]) -> Result<()> {
+        let limit = (self.0.session.send as usize - 2048) / 4;
+        for chunk in bytes.chunks(limit.min(65536)) {
+            self.require(
+                host::StagedWriterWriteParams {
+                    receiver: borrow(writer),
+                    bytes: chunk.to_vec(),
+                },
+                "Writer refused bytes",
+            )?;
+        }
+        Ok(())
+    }
+    fn finish(&mut self, writer: host::StagedWriter) -> Result<host::StagedArtifact> {
+        let artifact = self.require(
+            host::StagedWriterFinishParams {
+                receiver: borrow(&writer),
+            },
+            "Writer finish failed",
+        )?;
+        self.release(writer)?;
+        Ok(artifact)
+    }
+    /// Run a host-approved filter with a temporary artifact on stdin. No shell,
+    /// no stderr disclosure, no successful output before zero exit and end.
+    pub fn filter(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        let area = self.call(host::OpenStagingAreaParams {})?;
+        let writer = self.require(
+            host::StagingAreaCreateParams {
+                receiver: borrow(&area),
+                media_type: None,
+                metadata: vec![],
+            },
+            "Temporary staging refused",
+        )?;
+        self.write(&writer, input)?;
+        let artifact = self.finish(writer)?;
+        let stream = self.require(
+            host::OpenStagedArtifactParams {
+                artifact,
+                offset: DecimalU64(0),
+                length: None,
+            },
+            "Helper stdin unavailable",
+        )?;
+        let helper = self.require(
+            host::StartHelperParams {
+                name: name.into(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                input: Some(stream),
+                output: None,
+                credentials: vec![],
+            },
+            "Helper launch refused",
+        )?;
+        let mut output = Vec::new();
+        let mut exited = false;
+        loop {
+            use host::{HelperEvent::*, HelperPollState::*, HelperTerminal};
+            let event = self.call(host::HelperProcessNextEventParams {
+                receiver: borrow(&helper),
+                wait_ms: 250,
+            })?;
+            if event.invocation_cancel_requested {
+                return Err(failed("Invocation cancelled"));
+            }
+            match event.state {
+                End if exited => break,
+                _ if exited => return Err(failed("Unexpected event after helper exit")),
+                Pending => (),
+                Event(Output(chunk)) => {
+                    if chunk.channel == host::HelperOutputStream::Stdout {
+                        if chunk.bytes.len() > maximum - output.len() {
+                            return Err(failed("Helper output too large"));
+                        }
+                        output.extend(chunk.bytes);
+                    }
+                }
+                Event(Terminal(HelperTerminal::Exited(exit)))
+                    if exit.code == 0 && exit.output.is_none() =>
+                {
+                    exited = true
+                }
+                _ => return Err(failed("Helper did not complete successfully")),
+            }
+        }
+        self.release(helper)?;
+        self.release(area)?;
+        Ok(output)
+    }
+    /// Checkpoint exact in-memory content. Finish alone never counts as acceptance.
+    pub fn checkpoint(&mut self, component: Component, bytes: &[u8]) -> Result<CustodyReceipt> {
+        self.capture(component, |host, writer| host.write(writer, bytes))
+    }
+    /// Stream a mediated response to reservation staging, checking the response
+    /// headers and first bytes before any checkpoint is possible.
+    pub fn checkpoint_get(
+        &mut self,
+        component: Component,
+        url: String,
+        validate: impl FnOnce(Option<&str>, &[u8]) -> bool,
+    ) -> Result<CustodyReceipt> {
+        self.capture(component, |host, writer| {
+            let response = host.response(url)?;
+            let media = response
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                .map(|h| h.value.as_str());
+            let first = host
+                .read(&response.body)?
+                .ok_or_else(|| failed("Empty response"))?;
+            if !validate(media, &first) {
+                return Err(failed("Response content rejected"));
+            }
+            host.write(writer, &first)?;
+            while let Some(bytes) = host.read(&response.body)? {
+                if bytes.is_empty() {
+                    return Err(failed("Empty stream chunk"));
+                }
+                host.write(writer, &bytes)?;
+            }
+            host.release(response.body)
+        })
+    }
+    fn capture(
+        &mut self,
+        component: Component,
+        write: impl FnOnce(&mut Self, &host::StagedWriter) -> Result<()>,
+    ) -> Result<CustodyReceipt> {
+        let Component {
+            key,
+            metadata,
+            media_type,
+            size,
+        } = component;
+        let reserved = self.require(ReserveParams { key }, "Reservation refused")?;
+        let receipt = match reserved {
+            ReservationResult::AlreadyAccepted(receipt) => receipt,
+            ReservationResult::Reserved(ReservedComponent {
+                reservation,
+                authorised_bytes,
+            }) => {
+                if size > authorised_bytes.0 {
+                    self.require(
+                        AcquisitionReservationExtendParams {
+                            receiver: borrow(&reservation),
+                            additional_bytes: DecimalU64(size - authorised_bytes.0),
+                        },
+                        "Reservation extension refused",
+                    )?;
+                }
+                let writer = self.require(
+                    AcquisitionReservationOpenWriterParams {
+                        receiver: borrow(&reservation),
+                        media_type: Some(media_type),
+                        metadata,
+                    },
+                    "Reservation writer unavailable",
+                )?;
+                write(self, &writer)?;
+                let artifact = self.finish(writer)?;
+                if artifact.size_bytes.0 != size {
+                    return Err(failed("Unexpected artifact length"));
+                }
+                let receipt = self.require(
+                    AcquisitionReservationCheckpointParams {
+                        receiver: borrow(&reservation),
+                        artifact,
+                        continuation: ContinuationUpdate::Keep,
+                    },
+                    "Checkpoint refused",
+                )?;
+                self.release(reservation)?;
+                receipt
+            }
+        };
+        if receipt.size_bytes.0 != size {
+            return Err(failed("Unexpected custody receipt length"));
+        }
+        Ok(receipt)
+    }
+}
