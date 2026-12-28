@@ -7,13 +7,16 @@ from input_peer import can_resolve, resolve_call, export_call
 
 
 class Lifecycle(RpcPeer):
-    def batch(self, invocation):
+    def batch(self, invocation, credentials=None):
         call = {**LIFECYCLE, 'invocation': invocation, 'method': 'stashd:plugin/input-plugin.discover',
-                'params': {'credentials': [], 'request': {'input-id': 'window', 'intent': 'refresh',
+                'params': {'credentials': credentials if credentials is not None else [],
+                           'request': {'input-id': 'window', 'intent': 'refresh',
                            'options': [], 'continuation': None, 'refresh-state': None,
                            'maximum-items-per-batch': 1, 'maximum-expectation-changes-per-batch': 1}}}
         self.send(frame(call))
         callback = self.receive()
+        if credentials:
+            return call, callback
         self.assertEqual(callback['method'], 'stashd:plugin/input-host.commit-discovery-batch')
         self.assertEqual(callback['invocation'], invocation)
         self.assertEqual(callback['params'], {'batch': {'items': [], 'expectations': [],
@@ -222,6 +225,55 @@ class Lifecycle(RpcPeer):
             self.send(frame(response(callback, result)))
         self.assertEqual(self.receive()['result']['ok']['id'], 'window')
         self.finish()
+
+    def test_discovery_get_with_credential_reads_bounded_body(self):
+        self.start()
+        credentials = [{'name': 'session', 'reference': {'id': 'ref-one'}}]
+        call, opened = self.batch('credentialed', credentials)
+        client = self.resource('http-host.http-client', 'c')
+        body = self.resource('io-host.byte-stream', 'b')
+        self.assertEqual(opened['method'], 'stashd:plugin/http-host.open-http-client')
+        self.send(frame(response(opened, client)))
+        requested = self.receive()
+        self.assertEqual(requested['method'], 'stashd:plugin/http-host.http-client.request')
+        self.assertEqual(requested['params']['request'], {
+            'url': 'https://feed.invalid/discovery', 'method': 'GET',
+            'credential': {'id': 'ref-one'}, 'headers': [], 'body': None})
+        self.send(frame(response(requested, {'ok': {
+            'status': 200, 'headers': [], 'body': body}})))
+        self.drop(client)
+        for result in ([1, 2], None):
+            read = self.receive()
+            self.assertEqual(read['method'], 'stashd:plugin/io-host.byte-stream.read')
+            self.assertEqual(read['params'], {'self': body})
+            self.send(frame(response(read, {'ok': result})))
+        self.drop(body)
+        commit = self.receive()
+        self.assertEqual(commit['method'], 'stashd:plugin/input-host.commit-discovery-batch')
+        self.send(frame(response(commit, {'ok': None})))
+        self.assertEqual(self.receive(), response(call, {'ok': None}))
+        self.finish()
+
+    def test_discovery_get_with_credential_reports_credential_refusals(self):
+        credentials = [{'name': 'session', 'reference': {'id': 'ref-one'}}]
+        for error in ('credential-denied', 'credential-unavailable'):
+            with self.subTest(error=error):
+                self.start()
+                call, opened = self.batch('credentialed', credentials)
+                client = self.resource('http-host.http-client', 'c')
+                self.assertEqual(opened['method'], 'stashd:plugin/http-host.open-http-client')
+                self.send(frame(response(opened, client)))
+                requested = self.receive()
+                self.assertEqual(requested['method'], 'stashd:plugin/http-host.http-client.request')
+                self.assertEqual(requested['params']['request']['credential'], {'id': 'ref-one'})
+                wire_error = 'denied' if error == 'credential-denied' else 'credential-unavailable'
+                self.send(frame(response(requested, {'error': wire_error})))
+                self.drop(client)
+                reply = self.receive()
+                self.assertEqual(reply['result']['error']['tag'], error)
+                self.assertFalse(reply['result']['error']['value']['retryable'])
+                self.assertNotIn('ref-one', repr(reply))
+                self.finish()
 
     def test_json_post_transfers_the_staged_stream_once(self):
         self.start()

@@ -10,7 +10,7 @@ use std::io;
 pub use stashd_protocol::input_world::{
     input_host::*,
     input_plugin::*,
-    io_host::{CredentialBinding, PluginMetadata},
+    io_host::{CredentialBinding, CredentialReference, PluginMetadata},
     plugin_types::PluginErrorDetail,
 };
 pub use stashd_protocol::rpc::DecimalU64;
@@ -162,6 +162,7 @@ impl Host<'_, '_> {
         })
     }
     fn request(&mut self, request: http::HttpRequest) -> Result<http::HttpResponse> {
+        let credential_bound = request.credential.is_some();
         let client = self.call(http::OpenHttpClientParams {})?;
         let reply = self.call(http::HttpClientRequestParams {
             receiver: borrow(&client),
@@ -180,6 +181,12 @@ impl Host<'_, '_> {
             Outcome::Error(http::HttpError::RateLimited) => {
                 Err(PluginError::RateLimited(detail("HTTP rate limited", true)))
             }
+            Outcome::Error(http::HttpError::CredentialUnavailable) if credential_bound => Err(
+                PluginError::CredentialUnavailable(detail("HTTP credential unavailable", false)),
+            ),
+            Outcome::Error(http::HttpError::Denied) if credential_bound => Err(
+                PluginError::CredentialDenied(detail("HTTP credential denied", false)),
+            ),
             Outcome::Error(http::HttpError::Denied) => Err(failed("HTTP grant denied")),
             Outcome::Error(_) => Err(PluginError::Unavailable(detail(
                 "HTTP transfer failed",
@@ -199,6 +206,23 @@ impl Host<'_, '_> {
     pub fn get(&mut self, url: String, maximum: usize) -> Result<Vec<u8>> {
         let body = self.response(url)?.body;
         self.document(body, maximum)
+    }
+    /// Read a bounded document using an opaque, explicitly bound credential.
+    /// The host resolves the reference; the guest never materialises it.
+    pub fn get_with_credential(
+        &mut self,
+        url: String,
+        maximum: usize,
+        credential: CredentialReference,
+    ) -> Result<Vec<u8>> {
+        let response = self.request(http::HttpRequest {
+            method: "GET".into(),
+            url,
+            credential: Some(credential),
+            headers: vec![],
+            body: None,
+        })?;
+        self.document(response.body, maximum)
     }
     /// POST JSON via a host-owned temporary stream and read a bounded document.
     /// No cookies, credentials or redirects are requested. The host decides

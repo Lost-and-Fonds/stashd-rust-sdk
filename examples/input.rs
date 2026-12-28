@@ -23,7 +23,14 @@ impl Input for Window {
             metadata: vec![],
         })
     }
-    fn discover(&self, _: DiscoverParams, host: &mut Host<'_, '_>) -> Result<()> {
+    fn discover(&self, params: DiscoverParams, host: &mut Host<'_, '_>) -> Result<()> {
+        if let Some(binding) = params.credentials.into_iter().next() {
+            host.get_with_credential(
+                "https://feed.invalid/discovery".into(),
+                1024,
+                binding.reference,
+            )?;
+        }
         host.commit(DiscoveryBatch {
             items: vec![],
             expectations: vec![],
