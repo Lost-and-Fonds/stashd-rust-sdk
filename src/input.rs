@@ -191,10 +191,15 @@ impl Host<'_, '_> {
                 PluginError::CredentialDenied(detail("HTTP credential denied", false)),
             ),
             Outcome::Error(http::HttpError::Denied) => Err(failed("HTTP grant denied")),
-            Outcome::Error(_) => Err(PluginError::Unavailable(detail(
-                "HTTP transfer failed",
-                true,
-            ))),
+            // An interrupted body can be transient. A host-reported failure
+            // (e.g. an unrepresentable header) isn't a transport outage.
+            Outcome::Error(http::HttpError::Unavailable(_) | http::HttpError::BodyFailed(_)) => {
+                Err(PluginError::Unavailable(detail(
+                    "HTTP transfer failed",
+                    true,
+                )))
+            }
+            Outcome::Error(_) => Err(failed("HTTP request failed")),
         }
     }
     fn read(&mut self, stream: &host::ByteStream) -> Result<Option<Vec<u8>>> {

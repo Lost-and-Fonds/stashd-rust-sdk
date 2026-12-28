@@ -254,10 +254,15 @@ class Lifecycle(RpcPeer):
         self.assertEqual(self.receive(), response(call, {'ok': None}))
         self.finish()
 
-    def test_discovery_get_with_credential_reports_credential_refusals(self):
+    def test_discovery_get_classifies_http_errors_without_echoing_detail(self):
         credentials = [{'name': 'session', 'reference': {'id': 'ref-one'}}]
-        for wire_error, error in [('denied', 'credential-denied'), ('credential-unavailable', 'credential-unavailable'),
-                                  ('authentication-rejected', 'authentication')]:
+        for wire_error, error, retry in [
+                ('denied', 'credential-denied', False),
+                ('credential-unavailable', 'credential-unavailable', False),
+                ('authentication-rejected', 'authentication', False),
+                ({'tag': 'failed', 'value': 'private-detail'}, 'failed', False),
+                ({'tag': 'body-failed', 'value': 'private-detail'}, 'unavailable', True),
+                ({'tag': 'unavailable', 'value': 'private-detail'}, 'unavailable', True)]:
             with self.subTest(error=error):
                 self.start()
                 call, opened = self.batch('credentialed', credentials)
@@ -271,8 +276,9 @@ class Lifecycle(RpcPeer):
                 self.drop(client)
                 reply = self.receive()
                 self.assertEqual(reply['result']['error']['tag'], error)
-                self.assertFalse(reply['result']['error']['value']['retryable'])
+                self.assertIs(reply['result']['error']['value']['retryable'], retry)
                 self.assertNotIn('ref-one', repr(reply))
+                self.assertNotIn('private-detail', repr(reply))
                 self.finish()
 
     def test_json_post_transfers_the_staged_stream_once(self):
