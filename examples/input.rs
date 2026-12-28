@@ -8,7 +8,11 @@ impl Input for Window {
     }
     fn resolve(&self, params: ResolveParams, host: &mut Host<'_, '_>) -> Result<ResolvedInput> {
         if let Some(url) = params.source.reference {
-            host.get(url, 1024)?;
+            if url == "https://feed.invalid/query" {
+                host.post_json(url, &serde_json::json!({"page": 1}), 1024)?;
+            } else {
+                host.get(url, 1024)?;
+            }
         }
         Ok(ResolvedInput {
             id: "window".into(),
@@ -19,7 +23,14 @@ impl Input for Window {
             metadata: vec![],
         })
     }
-    fn discover(&self, _: DiscoverParams, host: &mut Host<'_, '_>) -> Result<()> {
+    fn discover(&self, params: DiscoverParams, host: &mut Host<'_, '_>) -> Result<()> {
+        if let Some(binding) = params.credentials.into_iter().next() {
+            host.get_with_credential(
+                "https://feed.invalid/discovery".into(),
+                1024,
+                binding.reference,
+            )?;
+        }
         host.commit(DiscoveryBatch {
             items: vec![],
             expectations: vec![],
@@ -28,18 +39,29 @@ impl Input for Window {
     }
     fn acquire(&self, params: AcquireParams, host: &mut Host<'_, '_>) -> Result<AcquisitionResult> {
         // The pipe peer pre-declares a sealed three-byte component.
-        host.checkpoint(
-            Component {
-                key: ComponentKey {
-                    asset_key: "book".into(),
-                    component_key: "page-1".into(),
-                },
-                media_type: "text/plain".into(),
-                metadata: vec![],
-                size: 3,
+        let component = Component {
+            key: ComponentKey {
+                asset_key: "book".into(),
+                component_key: "page-1".into(),
             },
-            b"abc",
-        )?;
+            media_type: "text/plain".into(),
+            metadata: vec![],
+            size: 3,
+        };
+        if params.item.id == "session" {
+            let output = host.filter_with_credentials(
+                "tool",
+                &["extract"],
+                b"abc",
+                64,
+                params.options.credentials,
+            )?;
+            host.checkpoint(component, &output)?;
+        } else if params.item.id == "helper" {
+            host.checkpoint_helper(component, "identity", &[], b"abc")?;
+        } else {
+            host.checkpoint(component, b"abc")?;
+        }
         Ok(AcquisitionResult {
             scope_revision: params.request.position.scope_revision,
             outcome: ScopeCoverage::Complete,

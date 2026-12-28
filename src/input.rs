@@ -8,7 +8,10 @@ use stashd_protocol::rpc::{Borrowed, Call, Handle, Outcome, Resource};
 use std::io;
 
 pub use stashd_protocol::input_world::{
-    input_host::*, input_plugin::*, io_host::PluginMetadata, plugin_types::PluginErrorDetail,
+    input_host::*,
+    input_plugin::*,
+    io_host::{CredentialBinding, CredentialReference, PluginMetadata},
+    plugin_types::PluginErrorDetail,
 };
 pub use stashd_protocol::rpc::DecimalU64;
 
@@ -150,16 +153,20 @@ impl Host<'_, '_> {
         )
     }
     fn response(&mut self, url: String) -> Result<http::HttpResponse> {
+        self.request(http::HttpRequest {
+            method: "GET".into(),
+            url,
+            credential: None,
+            headers: vec![],
+            body: None,
+        })
+    }
+    fn request(&mut self, request: http::HttpRequest) -> Result<http::HttpResponse> {
+        let credential_bound = request.credential.is_some();
         let client = self.call(http::OpenHttpClientParams {})?;
         let reply = self.call(http::HttpClientRequestParams {
             receiver: borrow(&client),
-            request: http::HttpRequest {
-                method: "GET".into(),
-                url,
-                credential: None,
-                headers: vec![],
-                body: None,
-            },
+            request,
         })?;
         self.release(client)?;
         match reply {
@@ -174,11 +181,25 @@ impl Host<'_, '_> {
             Outcome::Error(http::HttpError::RateLimited) => {
                 Err(PluginError::RateLimited(detail("HTTP rate limited", true)))
             }
+            Outcome::Error(http::HttpError::AuthenticationRejected) if credential_bound => Err(
+                PluginError::Authentication(detail("HTTP authentication rejected", false)),
+            ),
+            Outcome::Error(http::HttpError::CredentialUnavailable) if credential_bound => Err(
+                PluginError::CredentialUnavailable(detail("HTTP credential unavailable", false)),
+            ),
+            Outcome::Error(http::HttpError::Denied) if credential_bound => Err(
+                PluginError::CredentialDenied(detail("HTTP credential denied", false)),
+            ),
             Outcome::Error(http::HttpError::Denied) => Err(failed("HTTP grant denied")),
-            Outcome::Error(_) => Err(PluginError::Unavailable(detail(
-                "HTTP transfer failed",
-                true,
-            ))),
+            // An interrupted body can be transient. A host-reported failure
+            // (e.g. an unrepresentable header) isn't a transport outage.
+            Outcome::Error(http::HttpError::Unavailable(_) | http::HttpError::BodyFailed(_)) => {
+                Err(PluginError::Unavailable(detail(
+                    "HTTP transfer failed",
+                    true,
+                )))
+            }
+            Outcome::Error(_) => Err(failed("HTTP request failed")),
         }
     }
     fn read(&mut self, stream: &host::ByteStream) -> Result<Option<Vec<u8>>> {
@@ -192,6 +213,49 @@ impl Host<'_, '_> {
     /// Read a bounded document through host mediation, never a guest socket.
     pub fn get(&mut self, url: String, maximum: usize) -> Result<Vec<u8>> {
         let body = self.response(url)?.body;
+        self.document(body, maximum)
+    }
+    /// Read a bounded document using an opaque, explicitly bound credential.
+    /// The host resolves the reference; the guest never materialises it.
+    pub fn get_with_credential(
+        &mut self,
+        url: String,
+        maximum: usize,
+        credential: CredentialReference,
+    ) -> Result<Vec<u8>> {
+        let response = self.request(http::HttpRequest {
+            method: "GET".into(),
+            url,
+            credential: Some(credential),
+            headers: vec![],
+            body: None,
+        })?;
+        self.document(response.body, maximum)
+    }
+    /// POST JSON via a host-owned temporary stream and read a bounded document.
+    /// No cookies, credentials or redirects are requested. The host decides
+    /// whether this invocation may stage bytes and contact the origin.
+    pub fn post_json(
+        &mut self,
+        url: String,
+        value: &serde_json::Value,
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(value).map_err(|_| failed("Invalid JSON request"))?;
+        let stream = self.temporary_stream(&bytes)?;
+        let response = self.request(http::HttpRequest {
+            method: "POST".into(),
+            url,
+            credential: None,
+            headers: vec![http::HttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: Some(stream),
+        })?;
+        self.document(response.body, maximum)
+    }
+    fn document(&mut self, body: host::ByteStream, maximum: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.read(&body)? {
             if chunk.is_empty() || chunk.len() > maximum - bytes.len() {
@@ -226,15 +290,7 @@ impl Host<'_, '_> {
         self.release(writer)?;
         Ok(artifact)
     }
-    /// Run a host-approved filter with a temporary artifact on stdin. No shell,
-    /// no stderr disclosure, no successful output before zero exit and end.
-    pub fn filter(
-        &mut self,
-        name: &str,
-        args: &[&str],
-        input: &[u8],
-        maximum: usize,
-    ) -> Result<Vec<u8>> {
+    fn temporary_stream(&mut self, input: &[u8]) -> Result<host::ByteStream> {
         let area = self.call(host::OpenStagingAreaParams {})?;
         let writer = self.require(
             host::StagingAreaCreateParams {
@@ -252,35 +308,78 @@ impl Host<'_, '_> {
                 offset: DecimalU64(0),
                 length: None,
             },
-            "Helper stdin unavailable",
+            "Temporary stream unavailable",
         )?;
-        let helper = self.require(
-            host::StartHelperParams {
-                name: name.into(),
-                args: args.iter().map(|s| s.to_string()).collect(),
-                input: Some(stream),
-                output: None,
-                credentials: vec![],
-            },
-            "Helper launch refused",
-        )?;
+        self.release(area)?;
+        Ok(stream)
+    }
+    /// Run a host-approved filter with a temporary artifact on stdin. No shell,
+    /// no stderr disclosure, no successful output before zero exit and end.
+    pub fn filter(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+        maximum: usize,
+    ) -> Result<Vec<u8>> {
+        self.filter_with_credentials(name, args, input, maximum, Vec::new())
+    }
+    /// Like [`Self::filter`], requesting explicit helper environment bindings.
+    /// Rename only the requested lifecycle slots to host-approved environment
+    /// names. The host resolves the opaque references, never the plugin.
+    pub fn filter_with_credentials(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+        maximum: usize,
+        credentials: Vec<CredentialBinding>,
+    ) -> Result<Vec<u8>> {
+        let stream = self.temporary_stream(input)?;
+        let helper = match self.call(host::StartHelperParams {
+            name: name.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            input: Some(stream),
+            output: None,
+            credentials,
+        })? {
+            Outcome::Ok(helper) => helper,
+            Outcome::Error(host::HelperError::CredentialDenied) => {
+                return Err(PluginError::CredentialDenied(detail(
+                    "Helper credential denied",
+                    false,
+                )));
+            }
+            Outcome::Error(host::HelperError::CredentialUnavailable) => {
+                return Err(PluginError::CredentialUnavailable(detail(
+                    "Helper credential unavailable",
+                    false,
+                )));
+            }
+            Outcome::Error(_) => return Err(failed("Helper launch refused")),
+        };
         let mut output = Vec::new();
         let mut exited = false;
+        let mut cancelled = false;
         loop {
             use host::{HelperEvent::*, HelperPollState::*, HelperTerminal};
             let event = self.call(host::HelperProcessNextEventParams {
                 receiver: borrow(&helper),
                 wait_ms: 250,
             })?;
-            if event.invocation_cancel_requested {
-                return Err(failed("Invocation cancelled"));
+            if event.invocation_cancel_requested && !cancelled {
+                self.call(host::HelperProcessCancelParams {
+                    receiver: borrow(&helper),
+                })?;
+                cancelled = true;
             }
             match event.state {
                 End if exited => break,
                 _ if exited => return Err(failed("Unexpected event after helper exit")),
                 Pending => (),
+                Event(Terminal(_)) if cancelled => exited = true,
                 Event(Output(chunk)) => {
-                    if chunk.channel == host::HelperOutputStream::Stdout {
+                    if !cancelled && chunk.channel == host::HelperOutputStream::Stdout {
                         if chunk.bytes.len() > maximum - output.len() {
                             return Err(failed("Helper output too large"));
                         }
@@ -296,12 +395,89 @@ impl Host<'_, '_> {
             }
         }
         self.release(helper)?;
-        self.release(area)?;
+        if cancelled {
+            return Err(failed("Invocation cancelled"));
+        }
         Ok(output)
     }
     /// Checkpoint exact in-memory content. Finish alone never counts as acceptance.
     pub fn checkpoint(&mut self, component: Component, bytes: &[u8]) -> Result<CustodyReceipt> {
-        self.capture(component, |host, writer| host.write(writer, bytes))
+        self.capture(component, |host, writer| {
+            host.write(&writer, bytes)?;
+            Ok(writer)
+        })
+    }
+    /// Checkpoint the output of a host-approved helper through an owned writer.
+    /// Stdout is staged by the host; live stdout bytes and stderr are not exposed.
+    pub fn checkpoint_helper(
+        &mut self,
+        component: Component,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CustodyReceipt> {
+        let size = component.size;
+        self.capture(component, move |host, writer| {
+            let writer_id = writer.id().to_owned();
+            let stream = host.temporary_stream(input)?;
+            let helper = host.require(
+                host::StartHelperParams {
+                    name: name.into(),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    input: Some(stream),
+                    output: Some(writer),
+                    credentials: vec![],
+                },
+                "Helper launch refused",
+            )?;
+            let mut activity = 0;
+            let mut terminal = None;
+            let mut cancelled = false;
+            let mut valid = true;
+            loop {
+                use host::{HelperEvent::*, HelperPollState::*};
+                let event = host.call(host::HelperProcessNextEventParams {
+                    receiver: borrow(&helper),
+                    wait_ms: 250,
+                })?;
+                if event.invocation_cancel_requested && !cancelled {
+                    host.call(host::HelperProcessCancelParams {
+                        receiver: borrow(&helper),
+                    })?;
+                    cancelled = true;
+                }
+                // Drain even a rejected stream. Never include stderr or helper
+                // details (which may contain temporary URLs) in the result.
+                match event.state {
+                    End => break,
+                    _ if terminal.is_some() => return Err(failed("Event after helper terminal")),
+                    Pending => (),
+                    Event(Output(chunk)) => {
+                        valid &= chunk.channel == host::HelperOutputStream::Stderr
+                    }
+                    Event(StdoutActivity(count)) => {
+                        valid &= (activity..=size).contains(&count.0);
+                        activity = count.0;
+                    }
+                    Event(Terminal(result)) => terminal = Some(result),
+                }
+            }
+            host.release(helper)?;
+            let Some(host::HelperTerminal::Exited(exit)) = terminal else {
+                return Err(failed("Helper did not complete successfully"));
+            };
+            let returned = exit.output.ok_or_else(|| failed("Helper output missing"))?;
+            if cancelled
+                || !valid
+                || activity != size
+                || exit.code != 0
+                || returned.id() != writer_id
+            {
+                host.release(returned)?;
+                return Err(failed("Helper output rejected"));
+            }
+            Ok(returned)
+        })
     }
     /// Stream a mediated response to reservation staging, checking the response
     /// headers and first bytes before any checkpoint is possible.
@@ -324,20 +500,21 @@ impl Host<'_, '_> {
             if !validate(media, &first) {
                 return Err(failed("Response content rejected"));
             }
-            host.write(writer, &first)?;
+            host.write(&writer, &first)?;
             while let Some(bytes) = host.read(&response.body)? {
                 if bytes.is_empty() {
                     return Err(failed("Empty stream chunk"));
                 }
-                host.write(writer, &bytes)?;
+                host.write(&writer, &bytes)?;
             }
-            host.release(response.body)
+            host.release(response.body)?;
+            Ok(writer)
         })
     }
     fn capture(
         &mut self,
         component: Component,
-        write: impl FnOnce(&mut Self, &host::StagedWriter) -> Result<()>,
+        write: impl FnOnce(&mut Self, host::StagedWriter) -> Result<host::StagedWriter>,
     ) -> Result<CustodyReceipt> {
         let Component {
             key,
@@ -377,7 +554,7 @@ impl Host<'_, '_> {
                     },
                     "Reservation writer unavailable",
                 )?;
-                write(self, &writer)?;
+                let writer = write(self, writer)?;
                 let artifact = self.finish(writer)?;
                 if artifact.size_bytes.0 != size {
                     return Err(failed("Unexpected artifact length"));
