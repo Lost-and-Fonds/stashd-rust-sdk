@@ -54,9 +54,6 @@ class Lifecycle(RpcPeer):
         reservation = self.resource('input-host.acquisition-reservation', 'r')
         writer = self.resource('io-host.staged-writer', 'output-writer')
         helper = self.resource('io-host.helper-process', 'helper')
-        area = self.resource('io-host.staging-area', 'area')
-        temporary_writer = self.resource('io-host.staged-writer', 'temporary-writer')
-        upload = self.resource('io-host.byte-stream', 'upload')
         reserve = self.receive()
         self.assertEqual(reserve['method'], 'stashd:plugin/input-host.reserve')
         self.send(frame(response(reserve, {'ok': {'tag': 'reserved', 'value': {
@@ -66,6 +63,18 @@ class Lifecycle(RpcPeer):
                          'stashd:plugin/input-host.acquisition-reservation.open-writer')
         self.assertEqual(opened['params']['self'], reservation)
         self.send(frame(response(opened, {'ok': writer})))
+        upload = self.temporary_stream()
+        started = self.receive()
+        self.assertEqual(started['method'], 'stashd:plugin/io-host.start-helper')
+        self.assertEqual(started['params'], {'name': 'identity', 'args': [], 'input': upload,
+                                             'output': writer, 'credentials': []})
+        self.send(frame(response(started, {'ok': helper})))
+        return call, reservation, writer, helper
+
+    def temporary_stream(self):
+        area = self.resource('io-host.staging-area', 'area')
+        temporary_writer = self.resource('io-host.staged-writer', 'temporary-writer')
+        upload = self.resource('io-host.byte-stream', 'upload')
         artifact = {'reference': 'temporary', 'media-type': None, 'size-bytes': '3', 'metadata': []}
         for method, result in [('io-host.open-staging-area', area),
                                ('io-host.staging-area.create', {'ok': temporary_writer}),
@@ -79,12 +88,7 @@ class Lifecycle(RpcPeer):
             if method == 'io-host.staged-writer.write':
                 self.assertEqual(bytes(callback['params']['bytes']), b'abc')
             self.send(frame(response(callback, result)))
-        started = self.receive()
-        self.assertEqual(started['method'], 'stashd:plugin/io-host.start-helper')
-        self.assertEqual(started['params'], {'name': 'identity', 'args': [], 'input': upload,
-                                             'output': writer, 'credentials': []})
-        self.send(frame(response(started, {'ok': helper})))
-        return call, reservation, writer, helper
+        return upload
 
     def poll(self, helper, state, cancelled=False):
         callback = self.receive()
@@ -100,6 +104,27 @@ class Lifecycle(RpcPeer):
         self.assertEqual(callback['method'], 'stashd:plugin/rpc.resource-drop')
         self.assertEqual(callback['params'], {'resource': resource})
         self.send(frame(response(callback, None)))
+
+    def test_filter_with_credentials_reports_lifecycle_errors(self):
+        credentials = [{'name': 'session', 'reference': {'id': 'ref-one'}}]
+        for error in ('credential-denied', 'credential-unavailable'):
+            with self.subTest(error=error):
+                self.start()
+                call = self.acquisition_call('session')
+                call['params']['options']['credentials'] = credentials
+                self.send(frame(call))
+                upload = self.temporary_stream()
+                started = self.receive()
+                self.assertEqual(started['method'], 'stashd:plugin/io-host.start-helper')
+                self.assertEqual(started['params'], {
+                    'name': 'tool', 'args': ['extract'], 'input': upload,
+                    'output': None, 'credentials': credentials})
+                self.send(frame(response(started, {'error': error})))
+                reply = self.receive()
+                self.assertEqual(reply['result']['error']['tag'], error)
+                self.assertFalse(reply['result']['error']['value']['retryable'])
+                self.assertNotIn('ref-one', repr(reply))
+                self.finish()
 
     def test_checkpoint_helper_checkpoints_owned_writer(self):
         from hashlib import sha512

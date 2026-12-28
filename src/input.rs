@@ -8,7 +8,10 @@ use stashd_protocol::rpc::{Borrowed, Call, Handle, Outcome, Resource};
 use std::io;
 
 pub use stashd_protocol::input_world::{
-    input_host::*, input_plugin::*, io_host::PluginMetadata, plugin_types::PluginErrorDetail,
+    input_host::*,
+    input_plugin::*,
+    io_host::{CredentialBinding, PluginMetadata},
+    plugin_types::PluginErrorDetail,
 };
 pub use stashd_protocol::rpc::DecimalU64;
 
@@ -287,17 +290,42 @@ impl Host<'_, '_> {
         input: &[u8],
         maximum: usize,
     ) -> Result<Vec<u8>> {
+        self.filter_with_credentials(name, args, input, maximum, Vec::new())
+    }
+    /// Like [`Self::filter`], requesting explicit helper environment bindings.
+    /// Rename only the requested lifecycle slots to host-approved environment
+    /// names. The host resolves the opaque references, never the plugin.
+    pub fn filter_with_credentials(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        input: &[u8],
+        maximum: usize,
+        credentials: Vec<CredentialBinding>,
+    ) -> Result<Vec<u8>> {
         let stream = self.temporary_stream(input)?;
-        let helper = self.require(
-            host::StartHelperParams {
-                name: name.into(),
-                args: args.iter().map(|s| s.to_string()).collect(),
-                input: Some(stream),
-                output: None,
-                credentials: vec![],
-            },
-            "Helper launch refused",
-        )?;
+        let helper = match self.call(host::StartHelperParams {
+            name: name.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            input: Some(stream),
+            output: None,
+            credentials,
+        })? {
+            Outcome::Ok(helper) => helper,
+            Outcome::Error(host::HelperError::CredentialDenied) => {
+                return Err(PluginError::CredentialDenied(detail(
+                    "Helper credential denied",
+                    false,
+                )));
+            }
+            Outcome::Error(host::HelperError::CredentialUnavailable) => {
+                return Err(PluginError::CredentialUnavailable(detail(
+                    "Helper credential unavailable",
+                    false,
+                )));
+            }
+            Outcome::Error(_) => return Err(failed("Helper launch refused")),
+        };
         let mut output = Vec::new();
         let mut exited = false;
         let mut cancelled = false;

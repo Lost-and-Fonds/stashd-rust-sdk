@@ -41,7 +41,16 @@ impl Input for Window {
             metadata: vec![],
             size: 3,
         };
-        if params.item.id == "helper" {
+        if params.item.id == "session" {
+            let output = host.filter_with_credentials(
+                "tool",
+                &["extract"],
+                b"abc",
+                64,
+                params.options.credentials,
+            )?;
+            host.checkpoint(component, &output)?;
+        } else if params.item.id == "helper" {
             host.checkpoint_helper(component, "identity", &[], b"abc")?;
         } else {
             host.checkpoint(component, b"abc")?;
