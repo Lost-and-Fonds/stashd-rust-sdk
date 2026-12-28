@@ -15,6 +15,13 @@ stashd-sdk = "=0.1.0"
 See the [release checklist](RELEASE.md) for scope and verification. The
 pre-release interoperability run used source revision `1832051`.
 
+**After 0.1.0:** the Input extensions described below (`post_json`,
+`checkpoint_helper`, `filter_with_credentials` and `get_with_credential`)
+are in [Git revision `6684478`](https://github.com/Lost-and-Fonds/stashd-rust-sdk/commit/6684478222dfab3b8061a9574a19ab7db0a886de),
+not in the registry release. Pin a reviewed revision and commit the consumer's
+lockfile when using them. They use the existing v0.20 wire contract; a host
+must still grant each capability. No secrets belong in references or options.
+
 The SDK uses the [released Rust protocol crate](https://github.com/Lost-and-Fonds/stashd-rust-protocol/releases/tag/v0.1.0)
 from crates.io. `rust-toolchain.toml` pins development tools; the SDK targets
 Rust 1.85 or later. The pipe peers require Python 3. No Rust code in the SDK
