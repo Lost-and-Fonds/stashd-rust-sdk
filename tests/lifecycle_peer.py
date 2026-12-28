@@ -256,7 +256,8 @@ class Lifecycle(RpcPeer):
 
     def test_discovery_get_with_credential_reports_credential_refusals(self):
         credentials = [{'name': 'session', 'reference': {'id': 'ref-one'}}]
-        for error in ('credential-denied', 'credential-unavailable'):
+        for wire_error, error in [('denied', 'credential-denied'), ('credential-unavailable', 'credential-unavailable'),
+                                  ('authentication-rejected', 'authentication')]:
             with self.subTest(error=error):
                 self.start()
                 call, opened = self.batch('credentialed', credentials)
@@ -266,7 +267,6 @@ class Lifecycle(RpcPeer):
                 requested = self.receive()
                 self.assertEqual(requested['method'], 'stashd:plugin/http-host.http-client.request')
                 self.assertEqual(requested['params']['request']['credential'], {'id': 'ref-one'})
-                wire_error = 'denied' if error == 'credential-denied' else 'credential-unavailable'
                 self.send(frame(response(requested, {'error': wire_error})))
                 self.drop(client)
                 reply = self.receive()

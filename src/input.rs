@@ -181,6 +181,9 @@ impl Host<'_, '_> {
             Outcome::Error(http::HttpError::RateLimited) => {
                 Err(PluginError::RateLimited(detail("HTTP rate limited", true)))
             }
+            Outcome::Error(http::HttpError::AuthenticationRejected) if credential_bound => Err(
+                PluginError::Authentication(detail("HTTP authentication rejected", false)),
+            ),
             Outcome::Error(http::HttpError::CredentialUnavailable) if credential_bound => Err(
                 PluginError::CredentialUnavailable(detail("HTTP credential unavailable", false)),
             ),
